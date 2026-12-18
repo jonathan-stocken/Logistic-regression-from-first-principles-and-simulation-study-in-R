@@ -1,0 +1,455 @@
+---
+title: "GLM Assignment"
+author: "Ryan Daye, Alex Meyer, Jonathan Stocken"
+date: "2026-10-20"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+set.seed(2026)
+library(knitr)
+```
+
+# Part I
+## Task 1: Function to fit logistic regression model using IRLS
+
+For independent binary responses, the logistic regression model assumes
+
+$$
+Y_i \sim \operatorname{Bernoulli}(\pi_i).
+$$
+
+Since the mean of a Bernoulli random variable is its probability of success,
+
+$$
+\mu_i = \operatorname{E}(Y_i) = \pi_i.
+$$
+
+Therefore, the logit link can be written as
+
+$$
+\eta_i
+= \log\left(\frac{\mu_i}{1-\mu_i}\right)
+= \log\left(\frac{\pi_i}{1-\pi_i}\right)
+= \mathbf{x}_i^\top\boldsymbol{\beta}.
+$$
+
+Equivalently, the inverse link is
+
+$$
+\pi_i = \frac{1}{1+\exp(-\eta_i)}.
+$$
+
+The first column of the design matrix $\mathbf{X}$ is the intercept
+column. The following calculations are evaluated at the current
+coefficient vector $\boldsymbol{\beta}^{(k)}$ during each iteration.
+
+### Weights
+
+For a Bernoulli response,
+
+$$
+\operatorname{Var}(Y_i) = \pi_i(1-\pi_i).
+$$
+
+Writing the logit link as
+
+$$
+\eta_i
+= \log(\pi_i)-\log(1-\pi_i),
+$$
+
+and differentiating gives
+
+$$
+\frac{d\eta_i}{d\pi_i}
+= \frac{1}{\pi_i}+\frac{1}{1-\pi_i}
+= \frac{1}{\pi_i(1-\pi_i)}.
+$$
+
+Therefore, the derivative of the inverse link is
+
+$$
+\frac{d\pi_i}{d\eta_i} = \pi_i(1-\pi_i).
+$$
+
+Since $\mu_i=\pi_i$, we also have
+
+$$
+\frac{d\mu_i}{d\eta_i}
+=
+\frac{d\pi_i}{d\eta_i}.
+$$
+
+Substituting into the general IRLS weight formula gives
+
+$$
+\begin{aligned}
+w_i
+&= \frac{1}{\operatorname{Var}(Y_i)}
+   \left(\frac{d\mu_i}{d\eta_i}\right)^2 \\
+&= \frac{1}{\pi_i(1-\pi_i)}
+   \left(\frac{d\pi_i}{d\eta_i}\right)^2 \\
+&= \frac{[\pi_i(1-\pi_i)]^2}{\pi_i(1-\pi_i)} \\
+&= \pi_i(1-\pi_i).
+\end{aligned}
+$$
+
+The weight matrix is
+
+$$
+\mathbf{W} = \operatorname{diag}(w_1,\ldots,w_n).
+$$
+
+### Pseudodata
+
+The general formula for the pseudodata is
+
+$$
+z_i
+= \eta_i+(y_i-\mu_i)\frac{d\eta_i}{d\mu_i}.
+$$
+
+Using $\mu_i=\pi_i$ and the derivative of the logit link derived above,
+
+$$
+\begin{aligned}
+z_i
+&= \eta_i+(y_i-\pi_i)\frac{d\eta_i}{d\pi_i} \\
+&= \eta_i+\frac{y_i-\pi_i}{\pi_i(1-\pi_i)}.
+\end{aligned}
+$$
+
+### Update and returned information
+
+Starting from $\boldsymbol{\beta}^{(0)}=\mathbf{0}$, each IRLS update
+solves the weighted least squares system
+
+$$
+\left(\mathbf{X}^\top\mathbf{W}^{(k)}\mathbf{X}\right)
+\boldsymbol{\beta}^{(k+1)}
+=
+\mathbf{X}^\top\mathbf{W}^{(k)}\mathbf{z}^{(k)}.
+$$
+
+Here, $\mathbf{W}^{(k)}$ and $\mathbf{z}^{(k)}$ are calculated using
+the current coefficients $\boldsymbol{\beta}^{(k)}$.
+
+Following the slides' advice to solve the linear system directly,
+the code uses `solve(A, b)`. Multiplying $\mathbf{X}$ by the weight
+vector weights its rows without allocating the full $n \times n$
+matrix $\mathbf{W}$.
+
+Iteration stops when the largest absolute coefficient change is below
+$10^{-8}$, with a limit of 100 iterations.
+
+
+
+```{r fit-logistic}
+fit_logistic <- function(X, y) {
+  X <- as.matrix(X)
+
+  # Starting values for the coefficients
+  beta <- rep(0, ncol(X))
+
+  for (i in 1:100) {
+    # Calculate the current probabilities
+    eta <- as.vector(X %*% beta)
+    pi <- 1 / (1 + exp(-eta))
+
+    # Calculate weights and pseudodata
+    w <- pi * (1 - pi)
+    z <- eta + (y - pi) / w
+
+    # Update the coefficients using weighted least squares
+    info_mat <- t(X) %*% (w * X)
+    beta_new <- as.vector(solve(info_mat, t(X) %*% (w * z)))
+
+    # Calculate the change, then replace the old coefficients
+    change <- max(abs(beta_new - beta))
+    beta <- beta_new
+
+    if (change < 1e-8) {
+      break
+    }
+  }
+
+  if (change >= 1e-8) {
+    stop("IRLS did not converge.")
+  }
+
+  # Calculate information at the final coefficient estimates
+  eta <- as.vector(X %*% beta)
+  pi <- 1 / (1 + exp(-eta))
+  w <- pi * (1 - pi)
+  info_mat <- t(X) %*% (w * X)
+
+  return(list(beta = beta, info_mat = info_mat))
+}
+```
+\newpage
+## Task 2: Function to simulate data from logistic regression
+```{r simulate-logistic}
+
+sim_logistic <- function(X, beta) {
+  X <- as.matrix(X)
+
+  eta <- as.vector(X %*% beta)
+  pi <- 1 / (1 + exp(-eta))
+
+  # Independent Bernoulli draws: a binomial distribution with size = 1.
+  y <- rbinom(n = nrow(X), size = 1, prob = pi)
+
+  return(list(X = X, y = y))
+}
+```
+
+## Task 3: Parameter recovery check
+
+
+```{r parameter-recovery}
+# i) 
+n <- 10000
+
+# ii) Create the X matrix
+x <- runif(n, min = -1, max = 1)
+X <- cbind(1, x)
+
+# iii) choose true coefficients (intercept first, slope second).
+beta_true <- c(0.5, 1.5)
+
+# iv) simulate responses 
+d <- sim_logistic(X = X, beta = beta_true)
+
+# v) fit using our own IRLS function.
+m <- fit_logistic(X = d$X, y = d$y)
+
+# Estimate standard errors
+cov_mat <- solve(m$info_mat)
+se <- sqrt(diag(cov_mat))
+
+results <- data.frame(
+  Coefficient = c("Intercept (beta_0)", "Slope (beta_1)"),
+  True = beta_true,
+  Estimate = m$beta,
+  Std.Error = se
+)
+
+knitr::kable(
+  results,
+  digits = 6,
+  row.names = FALSE,
+  col.names = c("Coefficient", "True value", "Estimate", "Standard error"),
+  align = c("l", "r", "r", "r"),
+  caption = "Parameter recovery for the simulated logistic regression model."
+)
+```
+
+The standard errors were estimated using the large-sample approximation that the covariance matrix of the maximum likelihood estimates is the inverse Fisher information matrix. 
+
+We evaluated this matrix at the fitted coefficients:
+
+$$
+\widehat{\operatorname{Cov}}(\widehat{\boldsymbol{\beta}})
+=
+\left[\mathbf{I}(\widehat{\boldsymbol{\beta}})\right]^{-1}.
+$$
+
+The standard error's are then,
+
+$$
+\widehat{\operatorname{SE}}(\widehat{\beta}_j)
+=
+\sqrt{
+\left[
+\left\{\mathbf{I}(\widehat{\boldsymbol{\beta}})\right\}^{-1}
+\right]_{jj}
+}.
+$$
+
+The estimated coefficients are close to the chosen true values, as expected
+for this large simulated sample.
+
+\newpage
+# Part II: Simulating sampling distributions for logistic regression
+
+## Task 4: Fit the model and plot the fitted logistic curve
+
+```{r task4-fit-and-plot, echo=TRUE, fig.width=6.5, fig.height=4.5, fig.align='center', fig.cap="Observed binary responses and the fitted logistic curve."}
+
+logistic_data <- read.csv("logistic_data.csv")
+model_data <- glm(y ~ x, data = logistic_data,
+                  family = binomial(link = "logit"))
+beta_hat <- coef(model_data)
+
+# Predict on an ordered grid to draw a smooth fitted curve.
+x_grid <- data.frame(
+  x = seq(min(logistic_data$x), max(logistic_data$x), length.out = 500)
+)
+pi_grid <- predict(model_data, newdata = x_grid, type = "response")
+
+plot(logistic_data$x, logistic_data$y,
+     xlab = "x", ylab = "Response / fitted probability",
+     ylim = c(-0.05, 1.05), pch = 19, col = "grey40",
+     main = "Data and fitted logistic regression")
+lines(x_grid$x, pi_grid, col = "blue", lwd = 2)
+legend("topleft", legend = c("Observed response", "Fitted probability"),
+       pch = c(19, NA), lty = c(NA, 1), col = c("grey40", "blue"),
+       lwd = c(NA, 2), bty = "n")
+```
+
+## Task 5: Simulate the sampling distributions
+
+```{r task5-sampling-distributions, echo=TRUE}
+# Use the TRUE coefficients specified in Equation (1), not beta_hat.
+beta_star <- c("(Intercept)" = 0, x = 1)
+
+# Construct the design matrix once: the observed x values stay fixed.
+X_data <- model.matrix(model_data)
+B <- 10000L
+beta_draws <- matrix(NA_real_, nrow = B, ncol = ncol(X_data),
+                     dimnames = list(NULL, c("beta_0", "beta_1")))
+deviance_draws <- numeric(B)
+
+for (b in seq_len(B)) {
+  # Only the Bernoulli responses are redrawn in each repetition.
+  simulated_data <- sim_logistic(X = X_data, beta = beta_star)
+
+  # Task 5 explicitly requires R's glm(), rather than fit_logistic().
+  simulated_fit <- glm(
+    y ~ x,
+    data = data.frame(x = logistic_data$x, y = simulated_data$y),
+    family = binomial(link = "logit")
+  )
+
+  # Store the maximum likelihood estimates and fitted residual deviance.
+  beta_draws[b, ] <- coef(simulated_fit)
+  deviance_draws[b] <- deviance(simulated_fit)
+}
+
+# One row per simulation, ready for the comparisons in Tasks 6 and 7.
+sampling_draws <- data.frame(beta_draws, deviance = deviance_draws)
+```
+
+### Report item 5.1:
+
+We keep the predictors fixed because we are studying the sampling
+distributions conditional on the observed design matrix. At the specified
+true coefficients, repeated samples therefore use the same observed
+$x$ values and vary only the Bernoulli responses. Redrawing the predictors
+would instead estimate an unconditional sampling distribution that also
+incorporates variation in the design matrix.
+
+
+## Task 6: Histogram and model comparison for Binomial
+```{r  task6-deviance-plot, fig.width=6.5, fig.height=4.5, fig.align='center', fig.cap="Histogram of the 10,000 simulated deviances with the $\\chi^2_{28}$ density overlaid."}
+
+df_dev <- nrow(logistic_data) - length(beta_hat)   
+
+x_max <- max(max(deviance_draws), qchisq(0.999, df = df_dev))
+dev_grid <- seq(0, x_max, length.out = 500)
+chisq_dens <- dchisq(dev_grid, df = df_dev)
+
+hist_dev <- hist(deviance_draws, breaks = 50, plot = FALSE)
+
+hist(deviance_draws, breaks = 50, freq = FALSE,
+     col = "darkblue", border = "white",
+     xlim = c(0,x_max),
+     ylim = c(0, max(hist_dev$density, chisq_dens)),
+     xlab = "Deviance", main = "Simulated deviances vs chi-square density")
+lines(dev_grid, chisq_dens, col = "darkred", lwd = 2)
+legend("topleft",
+       legend = c("Simulated deviance", bquote(chi[.(df_dev)]^2 ~ "density")),
+       fill = c("darkblue", NA), border = c("darkblue", NA),
+       lty = c(NA, 1), col = c(NA, "darkred"), lwd = c(NA, 2), bty = "n")
+
+```
+
+### Report item 6.1: 
+
+The deviance compares our candidate model vs the maximal model which has one parameter per observation. The degrees of freedom is given by the difference between the number of parameters in the candidate model and in the maximal model n-p. In this case n = 30 and p = 2 hence the degrees of freedom are 28.
+
+### Report item 6.2:
+
+The simulated distribution is different from the theoretical chi-squared distribution as the theoretical is centered around its mean 28 and is fairly bell shaped with a slightly longer right tail. The simulated distribution has most of its observations at values of around 40 and is negatively skewed. Additionally, the deviance of the simulated distribution is limited to a value of 41.59 while the theoretical distribution is not. The simulated deviance values have a much smaller spread than the theoretical with them all between 22 and 41.59. The theoretical distribution expects the deviances to be much below where they actually fall. 
+As n grows so does the number of parameters for our maximal model while p remains constant this leads to the degrees of freedom becoming larger for the theoretical chi-squared. Increasing, n does not increase the amount of data per parameter which is required for the chi-squared large sample result to work. The simulated deviance grows at roughly $1.3n$, while the chi-squared distribution is centered near $n$. Thus, as n increases we would expect the two distributions to drift further apart.
+
+```{r}
+p_values <- pchisq(deviance_draws, df = df_dev, lower.tail = FALSE)
+type1_rate <- mean(p_values < 0.05)
+
+```
+
+```{r report-6-3-table, echo=FALSE}
+knitr::kable(
+  data.frame(
+    Quantity = c("Nominal type I error rate", "Estimated true type I error rate"),
+    Value = c("5.0%", sprintf("%.1f%%", 100 * type1_rate))
+  ),
+  align = c("l", "r"),
+  caption = "Nominal versus simulated type I error rate."
+)
+```
+
+### Report item 6.3:
+
+At a p-value of 0.05 the model was rejected 3.8% of the time instead of the nominal 5%. Thus, the test is conservative. This does not mean that there is evidence that the tests works well as the deviance distribution does differ from the $\chi^2_{28}$ distribution. 
+
+## Task 7: Regression coefficients 
+
+```{r task7-beta1-plot, fig.width=6.5, fig.height=4.5, fig.align='center', fig.cap="Histogram of the 10,000 simulated slope estimates with the normal approximation $N(\\beta_1^*, [\\mathbf{I}(\\boldsymbol{\\beta}^*)^{-1}]_{22})$ overlaid."}
+
+eta_star <- as.vector(X_data %*% beta_star)
+pi_star <- 1 / (1 + exp(-eta_star))
+w_star <- pi_star * (1 - pi_star)
+info_star <- t(X_data) %*% (w_star * X_data)
+cov_star <- solve(info_star)
+
+sd_star <- sqrt(diag(cov_star))   
+
+
+grid_b0 <- seq(min(beta_draws[, 1]), max(beta_draws[, 1]), length.out = 500)
+dens_b0 <- dnorm(grid_b0, mean = beta_star[1], sd = sd_star[1])
+hist_b0 <- hist(beta_draws[, 1], breaks = 50, plot = FALSE)
+
+hist(beta_draws[, 1], breaks = 50, freq = FALSE,
+     col = "darkblue", border = "white",
+     ylim = c(0, max(hist_b0$density, dens_b0)),
+     xlab = expression(hat(beta)[0]),
+     main = expression("Simulated " * hat(beta)[0] * " vs normal approximation"))
+lines(grid_b0, dens_b0, col = "darkred", lwd = 2)
+legend("topleft", legend = c("Simulated draws", "Normal approximation"),
+       fill = c("darkblue", NA), border = c("darkblue", NA),
+       lty = c(NA, 1), col = c(NA, "darkred"), lwd = c(NA, 2), bty = "n")
+
+
+grid_b1 <- seq(min(beta_draws[, 2]), max(beta_draws[, 2]), length.out = 500)
+dens_b1 <- dnorm(grid_b1, mean = beta_star[2], sd = sd_star[2])
+hist_b1 <- hist(beta_draws[, 2], breaks = 50, plot = FALSE)
+
+hist(beta_draws[, 2], breaks = 50, freq = FALSE,
+     col = "darkblue", border = "white",
+     xlim = c(min(beta_draws[, 2]), max(beta_draws[, 2])),
+     ylim = c(0, max(hist_b1$density, dens_b1)),
+     xlab = expression(hat(beta)[1]),
+     main = expression("Simulated " * hat(beta)[1] * " vs normal approximation"))
+lines(grid_b1, dens_b1, col = "darkred", lwd = 2)
+legend("topright", legend = c("Simulated draws", "Normal approximation"),
+       fill = c("darkblue", NA), border = c("darkblue", NA),
+       lty = c(NA, 1), col = c(NA, "darkred"), lwd = c(NA, 2), bty = "n")
+
+
+```
+
+### Report item 7.1:
+
+For $\hat\beta_0$ the histogram appears to follow the normal curve well being centered around 0 and appearing approximately symmetric along with a similar spread. The large spikes in the bars and the very low bar around zero is due to the small size of 30 binary responses meaning the estimate can only take on a limited set of values and is not continuous. For $\hat\beta_1$ the center and spread of the simulated sampling distribution match the normal distribution well. However, the histogram is slightly right skewed with a longer right tail to about 4 while the theoretical distribution is essentially zero after about 3. Increasing the size of n would cause greater agreement between the simulated values and the theoretical values for both $\hat\beta_0$ and $\hat\beta_1$ because the number of parameters is fixed so adding observations adds greater information about these two parameters. Asymptotic normality of the MLE holds when $n \to \infty$ with p fixed. Hence, as n grows larger the normal distribution becomes a better approximation for the simulated sampling distribution.  As a result the skew in  $\hat\beta_1$  would fade and $\hat\beta_0$ becomes more continuous.
+
+
+### Report item 7.2:
+
+Every simulated data set was simulated using true population parameters for $\beta_0$ and $\beta_1$. The estimates that we get scatter around the true values. Using the fact that for large samples the MLE has the following distribution $\hat{\boldsymbol\beta} \;\dot\sim\; N\!\left(\boldsymbol\beta, \mathbf I(\boldsymbol\beta)^{-1}\right)$ we can easily see that the mean for  $\hat\beta_0$ and $\hat\beta_1$ are their true parameter values of 0 and 1. To compute the variance we need to calculate the inverse of the Fisher information using the true parameter values this follows the same process as in task 3 except here we use the true coefficient values. We did this by calculating each $\pi_i^*$ from $\boldsymbol\beta^*$ and the 30 fixed observed $x$ values, formed the weights $w_i^* = \pi_i^*(1-\pi_i^*)$, computed $\mathbf I(\boldsymbol\beta^*) = \mathbf X^\top\mathbf W^*\mathbf X$, and took the diagonal entries of its inverse as the variances of $\hat\beta_0$ and $\hat\beta_1$.
+
+
+
